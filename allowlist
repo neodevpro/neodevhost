@@ -15,7 +15,9 @@ https://raw.githubusercontent.com/lingeringsound/10007_auto/refs/heads/master/Ad
 https://raw.githubusercontent.com/GoodnessJSON/PiHole-Whitelist/refs/heads/master/lists/optional-list.txt
 https://raw.githubusercontent.com/GoodnessJSON/PiHole-Whitelist/refs/heads/master/lists/whitelist.txt
 https://raw.githubusercontent.com/GoodnessJSON/PiHole-Whitelist/refs/heads/master/lists/referral-sites.txt
-https://raw.githubusercontent.com/rahilpathan/pihole-whitelist/refs/heads/main/4.VeryHighWL.txt
+# 4.VeryHighWL is intentionally disabled: it whitelists thousands of ad domains
+# (1-1ads.com, a-ads.com, ad-delivery.net, ...), which defeats the blocklist.
+#https://raw.githubusercontent.com/rahilpathan/pihole-whitelist/refs/heads/main/4.VeryHighWL.txt
 https://raw.githubusercontent.com/freekers/whitelist/master/domains/whitelist.txt
 https://raw.githubusercontent.com/mawenjian/china-cdn-domain-whitelist/master/china-cdn-domain-whitelist.txt
 https://raw.githubusercontent.com/Dogino/Discord-Phishing-URLs/main/official-domains.txt

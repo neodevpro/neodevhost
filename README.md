@@ -237,7 +237,6 @@ These are exactly the URLs listed in `allowlist`.
 | HaGeZi DNS Blocklists | [link](https://github.com/hagezi/dns-blocklists) |
 | AdAway White List | [link](https://github.com/lingeringsound/10007_auto) |
 | GoodnessJSON Pi-hole Whitelist | [link](https://github.com/GoodnessJSON/PiHole-Whitelist) |
-| Pi-hole VeryHighWL | [link](https://github.com/rahilpathan/pihole-whitelist) |
 | freekers whitelist | [link](https://github.com/freekers/whitelist) |
 | China CDN Domain Whitelist | [link](https://github.com/mawenjian/china-cdn-domain-whitelist) |
 | Discord official domains | [link](https://github.com/Dogino/Discord-Phishing-URLs) |
