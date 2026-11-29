@@ -95,6 +95,9 @@ Environment:
   KEEP_WORK_DIR=1         keep the temporary build directory
 
   CHECK_CONCURRENCY       liveness-check parallelism (default 400, CI uses 1000)
+  CHECK_STRICT_RESOLVERS  1 requires an overseas+China confirmation pair (CI)
+  CHECK_TRANSPORT         auto, https, http or udp (default auto)
+  CHECK_RESOLVERS         custom UDP resolvers or 'system'
   NEODEV_CHECK_LIMIT      check only the first N domains (debugging)
 EOF
 }
@@ -107,7 +110,7 @@ check_requirements() {
   for file in allowlist blocklist ownallowlist ownblocklist title README.md; do
     [[ -f "$file" ]] || fail "Required file not found: $file"
   done
-  for file in psl.awk extract.awk validate.awk ignore.awk reduce.awk exclude.awk render.awk deadblock.awk; do
+  for file in psl.awk extract.awk validate.awk punycode.awk ignore.awk reduce.awk exclude.awk render.awk deadblock.awk; do
     [[ -f "$LIB_DIR/$file" ]] || fail "Required library not found: lib/$file"
   done
 }
@@ -155,7 +158,13 @@ download_required() { # url output
 
 # One source URL per line, ignoring blanks and comments.
 read_urls() {
-  awk '{ sub(/\r$/, ""); sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); if ($0 != "" && $0 !~ /^#/) print }' "$1"
+  awk '
+    { sub(/\r$/, ""); sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+    $0 == "" || $0 ~ /^#/ { next }
+    $0 !~ /^https?:\/\// { print "invalid source URL: " $0 > "/dev/stderr"; failed = 1; next }
+    { print }
+    END { if (failed) exit 1 }
+  ' "$1"
 }
 
 # --------------------------------------------------------------------------
@@ -173,7 +182,8 @@ stage_reference_data() {
   (( tld_count >= MIN_TLDS )) || fail "IANA TLD list looks truncated ($tld_count entries)"
 
   # Normalize to "<flags> <suffix>" so every awk pass reads the same cheap
-  # representation. Flags: i/p = ICANN/private section, trailing w = wildcard.
+  # representation. Flags: i/p = ICANN/private section, trailing w = wildcard,
+  # e = exception rule (the suffix is the exception minus its first label).
   awk -v out="$WORK_DIR/psl.rules" '
     /^\/\/ ===BEGIN ICANN/   { section = "i"; next }
     /^\/\/ ===END ICANN/     { section = "";  next }
@@ -181,7 +191,8 @@ stage_reference_data() {
     /^\/\/ ===END PRIVATE/   { section = "";  next }
     {
       sub(/\r$/, "")
-      if (section == "" || $0 == "" || $0 ~ /^\/\// || $0 ~ /^!/) next
+      if (section == "" || $0 == "" || $0 ~ /^\/\//) next
+      if ($0 ~ /^!/) { print "e " substr($0, 2) > out; next }
       if (substr($0, 1, 2) == "*.") print section "w " substr($0, 3) > out
       else print section " " $0 > out
     }
@@ -199,8 +210,9 @@ stage_reference_data() {
 # extract.awk -> validate.awk -> sort -u
 normalize_candidates() { # input output [mode]
   local input="$1" output="$2" mode="${3:-}"
-  local reject_suffix=0
+  local reject_suffix=0 skip_exceptions=0
   [[ "$mode" == "allow" ]] && reject_suffix=1
+  [[ "$mode" == "block" ]] && skip_exceptions=1
 
   if [[ -n "$IDN_TOOL" ]]; then
     if ! "$IDN_TOOL" --quiet < "$input" > "$WORK_DIR/idn.out" 2>/dev/null; then
@@ -209,9 +221,9 @@ normalize_candidates() { # input output [mode]
     input="$WORK_DIR/idn.out"
   fi
 
-  awk -f "$LIB_DIR/extract.awk" "$input" \
+  awk -v skip_exceptions="$skip_exceptions" -f "$LIB_DIR/extract.awk" "$input" \
     | awk -v tlds="$TLD_LIST" -v psl_rules="$WORK_DIR/psl.rules" -v reject_suffix="$reject_suffix" \
-        -f "$LIB_DIR/psl.awk" -f "$LIB_DIR/validate.awk" \
+        -f "$LIB_DIR/punycode.awk" -f "$LIB_DIR/psl.awk" -f "$LIB_DIR/validate.awk" \
     | sort -u > "$output"
 }
 
@@ -262,8 +274,8 @@ apply_allowignore() {
 # The project's own lists are read from this checkout, so local edits take
 # effect immediately instead of waiting for a push to GitHub.
 build_own_lists() {
-  normalize_candidates ownallowlist "$WORK_DIR/own.allow"
-  normalize_candidates ownblocklist "$WORK_DIR/own.block"
+  normalize_candidates ownallowlist "$WORK_DIR/own.allow" allow
+  normalize_candidates ownblocklist "$WORK_DIR/own.block" block
   [[ -s "$WORK_DIR/own.allow" ]] || fail "No valid domains found in ownallowlist"
   [[ -s "$WORK_DIR/own.block" ]] || fail "No valid domains found in ownblocklist"
 
@@ -319,10 +331,12 @@ stage_exclusions() {
 # Stage: dead-domain check
 # --------------------------------------------------------------------------
 
-# Re-check every blocked domain and drop the ones that no longer resolve.
+# Re-check every blocked domain and drop the ones confirmed nonexistent.
 # tools/check-dead-domains.py resolves through DNS over HTTPS, then plain HTTP,
-# then UDP, and only records a name as dead when two lookups agree. Without
-# python or its dependencies the previously published list is reused as-is.
+# then UDP. NOERROR/NODATA and CNAME owners are alive; only NXDOMAIN without a
+# CNAME is a dead candidate, and it must be confirmed by two independent
+# resolvers in different regions. Without python, its dependencies, or an
+# independent resolver pair the previously published list is reused as-is.
 stage_dead_domains() {
   cp deadblock "$WORK_DIR/deadblock.previous" 2>/dev/null || : > "$WORK_DIR/deadblock.previous"
   cp "$WORK_DIR/deadblock.previous" "$WORK_DIR/deadblock"

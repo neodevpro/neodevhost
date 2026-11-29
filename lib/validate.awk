@@ -3,7 +3,7 @@
 # Input : candidate tokens from extract.awk
 # Output: lowercased domains, one per line (deduplicated by the caller)
 #
-# Checks: RFC label rules, punycode, IANA TLD membership, public suffix match.
+# Checks: RFC label rules, punycode decoding, IANA TLD membership, public suffix match.
 # With reject_suffix=1 (used for allowlists) a bare public suffix such as
 # "com.br" or "cloudfront.net" is discarded: it would let one entry suppress a
 # whole namespace.
@@ -33,13 +33,14 @@ function rejection(domain,   n, i, has, parent) {
   for (i = 1; i <= n; i++) {
     if (label[i] == "" || length(label[i]) > 63 || label[i] ~ /^-/ || label[i] ~ /-$/) return "invalid-label"
     if (substr(label[i], 3, 2) == "--" && label[i] !~ /^xn--/) return "invalid-label"
+    if (label[i] ~ /^xn--/ && !punycode_ok(label[i])) return "invalid-punycode"
   }
 
   # A bare ICANN suffix (com.br, co.uk, ...) is always a data error: blocking it
   # would take down a whole country namespace. Private suffixes are kept, since
   # blocking e.g. a dynamic-DNS platform is a legitimate choice.
-  if (PSL_ICANN[domain]) return "icann-suffix"
-  if (reject_suffix && (PSL_SUFFIX[domain] || PSL_WILDCARD[domain])) return "public-suffix"
+  if (psl_icann_suffix(domain)) return "icann-suffix"
+  if (reject_suffix && psl_is_suffix(domain)) return "public-suffix"
 
   psl_parents(domain, label, part)
   has = 0

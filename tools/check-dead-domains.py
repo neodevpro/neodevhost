@@ -7,18 +7,24 @@ writes the names that no longer exist to the output file. Each run re-checks the
 whole accumulated list, so domains that came back to life disappear while dead
 names that upstream dropped from its list are kept.
 
-A name is only recorded as dead when two independent resolvers agree. Names
-that cannot be resolved because of timeouts or broken authoritative servers are
-reported as unknown and left alone, so transient DNS failures never end up in
-the list.
+Only a name that returns NXDOMAIN *without* a CNAME is considered dead. A
+NOERROR answer, including NODATA, proves the name exists: empty non-terminals,
+mail-only names, TXT-only names and CNAME owners are all alive. An NXDOMAIN
+caused by a dead CNAME target still proves the owner exists.
+
+A dead candidate is confirmed by two independently selected resolvers (one
+overseas and one China when possible) using SOA queries. Names that cannot be
+resolved because of timeouts or broken authoritative servers are reported as
+unknown and never added to the list. A single endpoint is only accepted with
+``--no-confirm``, which is meant for debugging because it breaks independence.
 
 Resolution uses DNS over HTTPS when possible (immune to local DNS filtering and
 to firewalls that block UDP/53), falls back to the same JSON API over plain HTTP
-when TLS is blocked, and finally to plain UDP resolvers. Resolvers are tagged by
-region and a pool is only accepted when it still has enough overseas *and* China
-entries, so one network cannot decide the result on its own. Results are written
-to ``<output>.tmp`` after every batch and only replace the output file when the
-run completes, so a failed run never truncates the previous list.
+when TLS is blocked, and finally to plain UDP resolvers. Pools that cannot offer
+two independent endpoints are skipped unless ``--no-confirm`` is set. Results
+are written to ``<output>.tmp`` after every batch and only replace the output
+file when the run completes and the unknown-rate gate passes, so a failed run
+never truncates the previous list.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ import itertools
 import os
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import aiohttp
@@ -62,7 +69,9 @@ HTTPS_ENDPOINTS = (
 # Plain HTTP is only a fallback for networks that block TLS; it is unencrypted.
 # Aliyun is the only provider that still speaks the JSON API over plaintext
 # (everyone else - Cloudflare, Google, Quad9, DoH.sb - redirects to HTTPS), so
-# this pool is China-only and settles for a single endpoint.
+# this pool is China-only and has a single endpoint. A single endpoint cannot
+# independently confirm a dead domain, so auto mode skips it and strict mode
+# fails; --no-confirm is the explicit debugging escape hatch.
 HTTP_ENDPOINTS = (
     ("china", "http://223.5.5.5/resolve"),
 )
@@ -76,7 +85,24 @@ UDP_RESOLVERS = (
     ("china", "114.114.114.114"),
 )
 SINKHOLE_ADDRESSES = frozenset({"0.0.0.0", "127.0.0.1", "::", "::1"})
-RRTYPE_NUMBERS = {"A": 1, "AAAA": 28, "MX": 15}
+RRTYPE_NUMBERS = {"A": 1, "AAAA": 28, "SOA": 6}
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    region: str
+    value: str
+
+
+@dataclass(frozen=True)
+class Lookup:
+    """One DNS answer, tagged with the resolver that produced it."""
+
+    kind: str  # yes | nodata | nxdomain | error
+    addresses: tuple[str, ...] = ()
+    has_cname: bool = False
+    resolver: str = ""
+    region: str = ""
 
 
 def _region_counts(pairs: list[tuple[str, str]]) -> dict[str, int]:
@@ -86,18 +112,18 @@ def _region_counts(pairs: list[tuple[str, str]]) -> dict[str, int]:
     return counts
 
 
-def _interleave(pairs: list[tuple[str, str]]) -> list[str]:
+def _interleave(pairs: list[tuple[str, str]]) -> list[Endpoint]:
     """Alternate regions so two consecutive queries never share a network."""
     buckets: dict[str, list[str]] = {}
     for region, value in pairs:
         buckets.setdefault(region, []).append(value)
     # Known regions first, anything else (custom endpoints) after them.
     order = ["overseas", "china"] + [region for region in buckets if region not in ("overseas", "china")]
-    ordered: list[str] = []
+    ordered: list[Endpoint] = []
     for index in range(max((len(values) for values in buckets.values()), default=0)):
         for region in order:
             if index < len(buckets.get(region, ())):
-                ordered.append(buckets[region][index])
+                ordered.append(Endpoint(region, buckets[region][index]))
     return ordered
 
 
@@ -113,7 +139,7 @@ async def _select(
     args: argparse.Namespace,
     min_overseas: int | None = None,
     min_china: int | None = None,
-):
+) -> list[Endpoint] | None:
     """Return the reachable endpoints of a pool, or None when it is unusable.
 
     A pool is accepted when it still has ``--min-overseas`` overseas and
@@ -135,7 +161,7 @@ async def _select(
 
     if overseas >= required_overseas and china >= required_china:
         endpoints = _interleave(reachable)
-        print(f"using {label} ({detail}): {', '.join(endpoints)}")
+        print(f"using {label} ({detail}): {', '.join(endpoint.value for endpoint in endpoints)}")
         return endpoints
 
     if args.strict_resolvers:
@@ -147,11 +173,53 @@ async def _select(
 
 
 
-class DohTransport:
+class ResolverPool:
+    """Shared endpoint selection and confirmation-pair logic."""
+
+    def __init__(self, endpoints: list[Endpoint]) -> None:
+        if not endpoints:
+            raise ValueError("a resolver pool needs at least one endpoint")
+        self.endpoints = endpoints
+        self._cycle = itertools.cycle(range(len(endpoints)))
+        self._cross_pairs = [
+            (i, j)
+            for i, first in enumerate(endpoints)
+            for j, second in enumerate(endpoints)
+            if i < j and first.region != second.region and first.value != second.value
+        ]
+        self._same_region_pairs = [
+            (i, j)
+            for i, first in enumerate(endpoints)
+            for j, second in enumerate(endpoints)
+            if i < j and first.region == second.region and first.value != second.value
+        ]
+        self._confirm_cycle = (
+            itertools.cycle(self._cross_pairs or self._same_region_pairs)
+            if (self._cross_pairs or self._same_region_pairs)
+            else None
+        )
+
+    def has_cross_region_pair(self) -> bool:
+        return bool(self._cross_pairs)
+
+    def can_confirm(self, strict: bool) -> bool:
+        if strict and not self._cross_pairs:
+            # Explicit custom endpoints carry no region metadata; two distinct
+            # endpoints are the best independence guarantee available.
+            return all(endpoint.region == "custom" for endpoint in self.endpoints) and bool(
+                self._same_region_pairs
+            )
+        return bool(self._cross_pairs or self._same_region_pairs)
+
+    def next_confirmation_pair(self) -> tuple[int, int] | None:
+        return next(self._confirm_cycle) if self._confirm_cycle is not None else None
+
+
+class DohTransport(ResolverPool):
     """DNS over HTTPS using the JSON API of Cloudflare and Google."""
 
-    def __init__(self, endpoints: list[str], timeout: float, concurrency: int) -> None:
-        self._endpoints = itertools.cycle(endpoints)
+    def __init__(self, endpoints: list[Endpoint], timeout: float, concurrency: int) -> None:
+        super().__init__(endpoints)
         self._timeout = timeout
         self._session: aiohttp.ClientSession | None = None
         self._connector_limit = concurrency + 10
@@ -167,34 +235,52 @@ class DohTransport:
         if self._session is not None:
             await self._session.close()
 
-    async def query(self, name: str, rdtype: str, tries: int) -> tuple[str, list[str]]:
+    async def query(self, name: str, rdtype: str, tries: int, endpoint_index: int | None = None) -> Lookup:
+        endpoint = self.endpoints[0]
         for attempt in range(tries):
-            endpoint = next(self._endpoints)
+            index = endpoint_index if endpoint_index is not None else next(self._cycle)
+            endpoint = self.endpoints[index]
             try:
                 assert self._session is not None
                 async with self._session.get(
-                    endpoint,
+                    endpoint.value,
                     params={"name": name, "type": rdtype},
                     headers={"accept": "application/dns-json"},
                 ) as response:
                     response.raise_for_status()
                     payload = await response.json(content_type=None)
-            except (aiohttp.ClientError, asyncio.TimeoutError):
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
                 if attempt + 1 < tries:
                     await asyncio.sleep(0.2 * (attempt + 1))
-                continue
+                    continue
+                return Lookup("error", resolver=endpoint.value, region=endpoint.region)
+
+            if not isinstance(payload, dict):
+                return Lookup("error", resolver=endpoint.value, region=endpoint.region)
 
             status = payload.get("Status", 2)
+            raw_answers = payload.get("Answer", [])
+            answers = (
+                [record for record in raw_answers if isinstance(record, dict)]
+                if isinstance(raw_answers, list)
+                else []
+            )
+            has_cname = any(record.get("type") == 5 for record in answers)
             if status == 3:
-                return "nxdomain", []
+                return Lookup("nxdomain", (), has_cname, endpoint.value, endpoint.region)
             if status != 0:
                 if attempt + 1 < tries:
                     await asyncio.sleep(0.2 * (attempt + 1))
-                continue
+                    continue
+                return Lookup("error", resolver=endpoint.value, region=endpoint.region)
+
             wanted = RRTYPE_NUMBERS[rdtype]
-            addresses = [record.get("data", "") for record in payload.get("Answer", []) if record.get("type") == wanted]
-            return ("yes", addresses) if addresses else ("nodata", [])
-        return "error", []
+            addresses = tuple(
+                str(record.get("data", "")) for record in answers if record.get("type") == wanted
+            )
+            kind = "yes" if addresses else "nodata"
+            return Lookup(kind, addresses, has_cname, endpoint.value, endpoint.region)
+        return Lookup("error", resolver=endpoint.value, region=endpoint.region)
 
 
 def split_server(spec: str) -> tuple[str, int]:
@@ -205,16 +291,37 @@ def split_server(spec: str) -> tuple[str, int]:
     return spec, 53
 
 
-class UdpTransport:
+def _response_has_cname(response) -> bool:
+    if response is None:
+        return False
+    return any(rrset.rdtype == dns.rdatatype.CNAME for rrset in response.answer)
+
+
+def _nxdomain_response(exc, name: str):
+    """Return the response for the queried name from a dnspython NXDOMAIN."""
+    responses = exc.responses() if callable(getattr(exc, "responses", None)) else getattr(exc, "responses", {})
+    if not responses:
+        return None
+    wanted = dns.name.from_text(name)
+    if wanted in responses:
+        return responses[wanted]
+    for qname, response in responses.items():
+        if str(qname).rstrip(".").lower() == name.rstrip(".").lower():
+            return response
+    return next(iter(responses.values()))
+
+
+class UdpTransport(ResolverPool):
     """Round-robin over plain DNS resolvers so no single server gets hammered."""
 
-    def __init__(self, servers: list[str | None], timeout: float) -> None:
+    def __init__(self, endpoints: list[Endpoint], timeout: float) -> None:
+        super().__init__(endpoints)
         self._resolvers = []
-        for server in servers:
-            if server is None:
+        for endpoint in endpoints:
+            if endpoint.value == "system":
                 resolver = dns.asyncresolver.Resolver()
             else:
-                host, port = split_server(server)
+                host, port = split_server(endpoint.value)
                 resolver = dns.asyncresolver.Resolver(configure=False)
                 resolver.nameservers = [host]
                 resolver.port = port
@@ -222,7 +329,6 @@ class UdpTransport:
             resolver.lifetime = timeout
             resolver.retry_servfail = False
             self._resolvers.append(resolver)
-        self._cycle = itertools.cycle(self._resolvers)
 
     async def __aenter__(self) -> "UdpTransport":
         return self
@@ -230,59 +336,101 @@ class UdpTransport:
     async def __aexit__(self, *exc_info: object) -> None:
         return None
 
-    async def query(self, name: str, rdtype: str, tries: int) -> tuple[str, list[str]]:
+    async def query(self, name: str, rdtype: str, tries: int, endpoint_index: int | None = None) -> Lookup:
+        endpoint = self.endpoints[0]
         for attempt in range(tries):
-            resolver = next(self._cycle)
+            index = endpoint_index if endpoint_index is not None else next(self._cycle)
+            endpoint = self.endpoints[index]
+            resolver = self._resolvers[index]
             try:
-                answer = await resolver.resolve(name, rdtype, lifetime=resolver.lifetime, raise_on_no_answer=True)
-                if rdtype in ("A", "AAAA"):
-                    return "yes", [rdata.address for rdata in answer]
-                return "yes", []
-            except dns.resolver.NXDOMAIN:
-                return "nxdomain", []
-            except dns.resolver.NoAnswer:
-                return "nodata", []
+                answer = await resolver.resolve(
+                    name, rdtype, lifetime=resolver.lifetime, raise_on_no_answer=False
+                )
+            except dns.resolver.NXDOMAIN as exc:
+                return Lookup(
+                    "nxdomain",
+                    (),
+                    _response_has_cname(_nxdomain_response(exc, name)),
+                    endpoint.value,
+                    endpoint.region,
+                )
             except dns.exception.DNSException:
                 if attempt + 1 < tries:
                     await asyncio.sleep(0.2 * (attempt + 1))
-        return "error", []
+                    continue
+                return Lookup("error", resolver=endpoint.value, region=endpoint.region)
+
+            has_cname = _response_has_cname(answer.response)
+            if answer.rrset is None:
+                return Lookup("nodata", (), has_cname, endpoint.value, endpoint.region)
+            if rdtype in ("A", "AAAA"):
+                addresses = tuple(rdata.address for rdata in answer)
+                return Lookup("yes", addresses, has_cname, endpoint.value, endpoint.region)
+            return Lookup("yes", (), has_cname, endpoint.value, endpoint.region)
+        return Lookup("error", resolver=endpoint.value, region=endpoint.region)
 
 
 async def _probe(transport, name: str, tries: int, sinkhole_dead: bool) -> str:
-    a_kind, addresses = await transport.query(name, "A", tries)
-    if a_kind == "nxdomain":
-        return DEAD  # NXDOMAIN is independent of the record type
-    if a_kind == "error":
+    """Return the liveness of ``name`` using DNS existence, not address types.
+
+    ``NOERROR`` means the name exists even when it has no A/AAAA/MX record:
+    empty non-terminals, mail-only names, TXT-only names and CNAME owners all
+    belong here. Only ``NXDOMAIN`` without a CNAME proves the queried name is
+    absent; an NXDOMAIN caused by a CNAME target still proves the owner exists.
+    """
+    a = await transport.query(name, "A", tries)
+    if a.kind == "error":
+        return UNKNOWN
+    if a.kind == "nxdomain":
+        return ALIVE if a.has_cname else DEAD
+    if a.kind == "nodata":
+        return ALIVE
+
+    usable = [address for address in a.addresses if address not in SINKHOLE_ADDRESSES]
+    if usable or not a.addresses:
+        return ALIVE
+
+    # The name exists but only points at 0.0.0.0 / loopback. Check AAAA before
+    # calling it sinkholed, then leave the final decision to the caller.
+    aaaa = await transport.query(name, "AAAA", tries)
+    if aaaa.kind == "error":
+        return UNKNOWN
+    usable = [address for address in aaaa.addresses if address not in SINKHOLE_ADDRESSES]
+    if usable or aaaa.has_cname:
+        return ALIVE
+    return DEAD if sinkhole_dead else SINKHOLED
+
+
+async def _confirm_dead(transport, name: str, args: argparse.Namespace) -> str:
+    """Confirm a dead candidate with two independent resolvers.
+
+    A is the fast first probe, but SOA is the safest existence type: NOERROR
+    (including NODATA) proves the name exists, while NXDOMAIN with a CNAME
+    proves the owner exists and only its target is missing.
+    """
+    pair = transport.next_confirmation_pair()
+    if pair is None:
         return UNKNOWN
 
-    usable = [address for address in addresses if address not in SINKHOLE_ADDRESSES]
-    aaaa_addresses: list[str] = []
-    if not usable:
-        aaaa_kind, aaaa_addresses = await transport.query(name, "AAAA", tries)
-        if aaaa_kind == "error":
-            return UNKNOWN
-        usable = [address for address in aaaa_addresses if address not in SINKHOLE_ADDRESSES]
-
-    if usable:
-        return ALIVE
-    if addresses or aaaa_addresses:
-        # The name resolves, but only to 0.0.0.0 / loopback: nothing is reachable.
-        return DEAD if sinkhole_dead else SINKHOLED
-
-    # No address records at all: mail-only domains still count as alive.
-    mx_kind, _ = await transport.query(name, "MX", tries)
-    if mx_kind == "yes":
-        return ALIVE
-    if mx_kind == "error":
+    first, second = pair
+    lookups = await asyncio.gather(
+        transport.query(name, "SOA", args.tries, endpoint_index=first),
+        transport.query(name, "SOA", args.tries, endpoint_index=second),
+    )
+    if any(lookup.kind == "error" for lookup in lookups):
         return UNKNOWN
-    return DEAD
+    if all(lookup.kind == "nxdomain" and not lookup.has_cname for lookup in lookups):
+        return DEAD
+    if any(lookup.has_cname or lookup.kind in ("yes", "nodata") for lookup in lookups):
+        return ALIVE
+    return UNKNOWN
 
 
 async def check_and_report(transport, semaphore: asyncio.Semaphore, name: str, args: argparse.Namespace) -> tuple[str, str]:
     async with semaphore:
         status = await _probe(transport, name, args.tries, args.sinkhole_dead)
         if status == DEAD and not args.no_confirm:
-            status = await _probe(transport, name, args.tries, args.sinkhole_dead)
+            status = await _confirm_dead(transport, name, args)
         return name, status
 
 
@@ -311,9 +459,26 @@ async def _doh_reachable(endpoint: str, timeout: float) -> bool:
             ) as response:
                 response.raise_for_status()
                 payload = await response.json(content_type=None)
-                return payload.get("Status", 2) in (0, 3)
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+                return isinstance(payload, dict) and payload.get("Status", 2) in (0, 3)
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         return False
+
+
+def _confirmation_ready(transport, args: argparse.Namespace, label: str) -> bool:
+    if args.no_confirm:
+        return True
+    if transport.can_confirm(strict=args.strict_resolvers):
+        if not transport.has_cross_region_pair():
+            print(
+                f"warning: dead confirmation for {label} uses multiple endpoints in the same region",
+                file=sys.stderr,
+            )
+        return True
+    print(
+        f"{label} cannot confirm dead domains with two independent resolvers",
+        file=sys.stderr,
+    )
+    return False
 
 
 async def build_transport(args: argparse.Namespace):
@@ -323,11 +488,19 @@ async def build_transport(args: argparse.Namespace):
     if custom:
         # Explicit endpoints are the caller's decision, so no region rules apply.
         checks = await asyncio.gather(*(_doh_reachable(endpoint, args.timeout) for endpoint in custom))
-        endpoints = [endpoint for endpoint, ok in zip(custom, checks) if ok]
+        endpoints = [
+            Endpoint("custom", endpoint) for endpoint, ok in zip(custom, checks) if ok
+        ]
         if not endpoints:
             raise SystemExit("no custom DNS endpoint reachable")
-        print("using custom DNS endpoints: " + ", ".join(endpoints))
-        return DohTransport(endpoints, args.timeout, args.concurrency)
+        print("using custom DNS endpoints: " + ", ".join(endpoint.value for endpoint in endpoints))
+        transport = DohTransport(endpoints, args.timeout, args.concurrency)
+        if not _confirmation_ready(transport, args, "custom DNS endpoints"):
+            raise SystemExit(
+                "custom DNS endpoints cannot confirm dead domains independently; "
+                "add a second endpoint or pass --no-confirm for debugging"
+            )
+        return transport
 
     if mode in ("auto", "https", "http"):
         https_pool = (("HTTPS", HTTPS_ENDPOINTS),)
@@ -339,32 +512,59 @@ async def build_transport(args: argparse.Namespace):
             # the region mix instead of being permanently unusable.
             floor = {"min_overseas": 0, "min_china": 1} if label == "HTTP" else {}
             endpoints = await _select(f"DNS over {label}", pool, _doh_reachable, args, **floor)
-            if endpoints:
-                # The plain HTTP endpoints are heavily rate limited; a few hundred
-                # parallel requests already produce SERVFAIL/timeouts.
-                if label == "HTTP" and args.concurrency > 200:
-                    print(f"capping concurrency to 200 for plain HTTP endpoints (requested {args.concurrency})")
-                    args.concurrency = 200
-                return DohTransport(endpoints, args.timeout, args.concurrency)
+            if not endpoints:
+                continue
+            # The plain HTTP endpoints are heavily rate limited; a few hundred
+            # parallel requests already produce SERVFAIL/timeouts.
+            if label == "HTTP" and args.concurrency > 200:
+                print(f"capping concurrency to 200 for plain HTTP endpoints (requested {args.concurrency})")
+                args.concurrency = 200
+            transport = DohTransport(endpoints, args.timeout, args.concurrency)
+            if not _confirmation_ready(transport, args, f"DNS over {label}"):
+                print(f"skipping DNS over {label}: no independent confirmation pair", file=sys.stderr)
+                continue
+            return transport
 
         if mode in ("https", "http"):
             raise SystemExit(f"no DNS over {mode.upper()} pool met the resolver requirements")
-        print("warning: no DNS over HTTP(S) pool is usable, falling back to UDP")
+        print(
+            "warning: no DNS over HTTP(S) pool is usable and independently confirmable, falling back to UDP"
+        )
 
     if args.resolvers in ("system", "auto"):
         if args.resolvers == "system":
+            transport = UdpTransport([Endpoint("system", "system")], args.timeout)
+            if not _confirmation_ready(transport, args, "system resolver"):
+                raise SystemExit(
+                    "the system resolver cannot confirm dead domains independently; "
+                    "pass --no-confirm only for debugging"
+                )
             print("using the system resolver")
-            return UdpTransport([None], args.timeout)
+            return transport
 
-        servers = await _select("UDP resolvers", UDP_RESOLVERS, _udp_reachable, args)
-        if not servers:
+        endpoints = await _select("UDP resolvers", UDP_RESOLVERS, _udp_reachable, args)
+        if not endpoints:
             print("warning: no public UDP resolver is reachable, using the system resolver", file=sys.stderr)
-            servers = [None]
-        return UdpTransport(servers, args.timeout)
+            endpoints = [Endpoint("system", "system")]
+        transport = UdpTransport(endpoints, args.timeout)
+        if not _confirmation_ready(transport, args, "UDP resolvers"):
+            raise SystemExit(
+                "no independent UDP resolver pair is available; "
+                "pass --no-confirm only for debugging"
+            )
+        return transport
 
     servers = [server.strip() for server in args.resolvers.split(",") if server.strip()]
+    if not servers:
+        raise SystemExit("no UDP resolvers were provided")
+    transport = UdpTransport([Endpoint("custom", server) for server in servers], args.timeout)
+    if not _confirmation_ready(transport, args, "custom UDP resolvers"):
+        raise SystemExit(
+            "custom UDP resolvers cannot confirm dead domains independently; "
+            "add a second resolver or pass --no-confirm for debugging"
+        )
     print(f"using UDP resolvers: {', '.join(servers)}")
-    return UdpTransport(servers, args.timeout)
+    return transport
 
 
 def read_lines(path: Path) -> list[str]:
@@ -435,10 +635,12 @@ async def run(args: argparse.Namespace) -> int:
 
     candidates = load_domains(input_path)
     checked_names = set(candidates)
+    previous_dead: set[str] = set()
     if not args.fresh:
         # Domains dropped from the upstream list are still re-checked, otherwise
         # every run would throw away the dead names the list was built for.
-        kept = [name for name in load_domains(output_path) if name not in checked_names]
+        previous_dead = set(load_domains(output_path))
+        kept = [name for name in previous_dead if name not in checked_names]
         if kept:
             print(f"re-checking {len(kept)} previously recorded domains")
         candidates.extend(kept)
@@ -477,6 +679,14 @@ async def run(args: argparse.Namespace) -> int:
             for key, value in retry_counts.items():
                 totals[key] += value
 
+    # A transient failure must not erase a previously confirmed verdict. Names
+    # that are still unknown keep their previous dead status, but new names are
+    # never added on an unknown answer.
+    retained = set(unknown) & previous_dead
+    if retained:
+        dead.update(retained)
+        print(f"keeping {len(retained)} previously confirmed dead domains that were unknown this run")
+
     elapsed = time.monotonic() - started
     print(
         f"{input_path.name}: {len(candidates)} checked in {elapsed:.1f}s - "
@@ -489,13 +699,19 @@ async def run(args: argparse.Namespace) -> int:
         print("\n".join(sorted(dead)))
         return 0
 
+    # Gate before publishing: a run that could not resolve most names must not
+    # replace the previous list, even though the partial .tmp file exists.
+    if len(unknown) > len(candidates) / 2:
+        print("too many domains could not be resolved, check the DNS setup", file=sys.stderr)
+        try:
+            temporary_path.unlink()
+        except FileNotFoundError:
+            pass
+        return 1
+
     write_domains(temporary_path, dead)
     os.replace(temporary_path, output_path)
     print(f"wrote {len(dead)} domains to {output_path}")
-
-    if len(unknown) > len(candidates) / 2:
-        print("too many domains could not be resolved, check the DNS setup", file=sys.stderr)
-        return 1
     return 0
 
 
@@ -535,7 +751,8 @@ def main() -> int:
         "--resolvers",
         default=os.environ.get("CHECK_RESOLVERS", "auto"),
         help="UDP resolvers: comma separated host or host:port list, 'system' or 'auto' "
-        "(default: auto; e.g. 127.0.0.1:15353 for a local AdGuard Home)",
+        "(default: auto; e.g. 127.0.0.1:15353 for a local AdGuard Home). "
+        "A single resolver requires --no-confirm",
     )
     parser.add_argument(
         "--min-overseas",
@@ -553,9 +770,9 @@ def main() -> int:
         "--strict-resolvers",
         action="store_true",
         default=os.environ.get("CHECK_STRICT_RESOLVERS", "") not in ("", "0", "false"),
-        help="fail instead of continuing when a pool is below the required mix",
+        help="fail instead of continuing when a pool is below the required mix or cannot confirm dead domains across regions",
     )
-    parser.add_argument("--no-confirm", action="store_true", help="skip the second resolver confirmation")
+    parser.add_argument("--no-confirm", action="store_true", help="accept a dead candidate from one resolver (debugging; breaks independence)")
     parser.add_argument("--no-retry", action="store_true", help="do not retry names that could not be resolved")
     parser.add_argument(
         "--sinkhole-dead",

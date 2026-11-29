@@ -54,6 +54,9 @@ jobs:
       - name: Run stage tests
         run: bash tests/run.sh
 
+      - name: Run dead-domain checker tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
       - name: Build lists
         run: |
           # Bulk DNS lookups hold one socket per worker.

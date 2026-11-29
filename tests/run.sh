@@ -32,11 +32,11 @@ assert_eq() { # name expected actual
   fi
 }
 
-extract() { awk -f "$LIB/extract.awk"; }
+extract() { awk -v skip_exceptions="${1:-0}" -f "$LIB/extract.awk"; }
 
 validate() { # reject_suffix(0|1)
   awk -v tlds="$TLDS" -v psl_rules="$PSL" -v reject_suffix="${1:-0}" \
-    -f "$LIB/psl.awk" -f "$LIB/validate.awk"
+    -f "$LIB/punycode.awk" -f "$LIB/psl.awk" -f "$LIB/validate.awk"
 }
 
 reduce() { awk -f "$LIB/psl.awk" -f "$LIB/reduce.awk"; }
@@ -68,6 +68,9 @@ EOF
 assert_eq "multi-format extraction" \
   "hosts.example adblock.example allowed.example dnsmasq.example url.example multi1.example multi2.example wild.example port.example inline.example" \
   "$(extract < "$WORK/raw.txt" | tr '\n' ' ' | sed 's/ $//')"
+assert_eq "adblock exceptions skipped in block mode" \
+  "hosts.example adblock.example dnsmasq.example url.example multi1.example multi2.example wild.example port.example inline.example" \
+  "$(extract 1 < "$WORK/raw.txt" | tr '\n' ' ' | sed 's/ $//')"
 
 echo "validate.awk"
 cat > "$WORK/candidates.txt" <<'EOF'
@@ -84,9 +87,12 @@ domain..com
 example.com
 sub.example.com
 xn--fiqs8s.com
+xn--bcher-kva.com
+xn--a.com
+xn---.com
 EOF
 assert_eq "accept/reject rules" \
-  "good.domain.com upper.domain.com trailing.domain.com xn--fiqs8s.com" \
+  "good.domain.com upper.domain.com trailing.domain.com xn--fiqs8s.com xn--bcher-kva.com" \
   "$(validate 0 < "$WORK/candidates.txt" | tr '\n' ' ' | sed 's/ $//')"
 
 cat > "$WORK/suffixes.txt" <<'EOF'
@@ -94,8 +100,9 @@ com.br
 foo.com.br
 github.io
 run.app
+foo.ck
 EOF
-assert_eq "public suffixes dropped from allowlists" "foo.com.br" \
+assert_eq "public suffixes dropped from allowlists" "foo.com.br run.app" \
   "$(validate 1 < "$WORK/suffixes.txt" | tr '\n' ' ' | sed 's/ $//')"
 
 cat > "$WORK/icann.txt" <<'EOF'
@@ -105,6 +112,17 @@ foo.com.br
 EOF
 assert_eq "ICANN suffixes rejected everywhere, private ones kept" "github.io foo.com.br" \
   "$(validate 0 < "$WORK/icann.txt" | tr '\n' ' ' | sed 's/ $//')"
+
+cat > "$WORK/exceptions.txt" <<'EOF'
+city.kawasaki.jp
+foo.city.kawasaki.jp
+foo.kawasaki.jp
+kawasaki.jp
+com.br
+EOF
+assert_eq "PSL exceptions keep the registrable domain" \
+  "city.kawasaki.jp foo.city.kawasaki.jp kawasaki.jp" \
+  "$(validate 1 < "$WORK/exceptions.txt" | tr '\n' ' ' | sed 's/ $//')"
 
 
 
@@ -134,6 +152,17 @@ EOF
 assert_eq "allow entry covers itself and subdomains, not whole namespaces" \
   "com.br ads.com.br a.github.io bucket.s3.amazonaws.com" \
   "$(exclude "$WORK/exclusions.txt" < "$WORK/blocked.txt" | tr '\n' ' ' | sed 's/ $//')"
+
+cat > "$WORK/exclusions-exception.txt" <<'EOF'
+city.kawasaki.jp
+EOF
+cat > "$WORK/blocked-exception.txt" <<'EOF'
+city.kawasaki.jp
+foo.city.kawasaki.jp
+foo.kawasaki.jp
+EOF
+assert_eq "PSL exception keeps registrable-domain coverage" "foo.kawasaki.jp" \
+  "$(exclude "$WORK/exclusions-exception.txt" < "$WORK/blocked-exception.txt" | tr '\n' ' ' | sed 's/ $//')"
 
 echo "ignore.awk"
 cat > "$WORK/allowignore.txt" <<'EOF'

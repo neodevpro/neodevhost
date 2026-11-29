@@ -4,6 +4,9 @@
 # rules (including @@ exceptions), URL lists, and anything separated by spaces
 # or commas. Purely cosmetic rules are dropped: they carry no DNS information
 # and would otherwise block a whole site because of one banner selector.
+#
+# In a blocklist an @@ rule is an exception, not a block target. Set
+# skip_exceptions=1 when reading blocklists; allowlists keep the host.
 
 {
   sub(/\r$/, "")
@@ -11,6 +14,7 @@
   sub(/^[[:space:]]+/, "", line)
   sub(/[[:space:]]+$/, "", line)
   if (line == "" || line ~ /^#/ || line ~ /^!/ || line ~ /^\/\// || line ~ /^\[/) next
+  if (skip_exceptions && line ~ /^@@/) next
   if (line ~ /##/ || line ~ /#@#/ || line ~ /#\?#/ || line ~ /#\$#/) next
   sub(/[[:space:]]#.*$/, "", line)
 
@@ -28,6 +32,7 @@
   for (i = 1; i <= count; i++) {
     candidate = fields[i]
     if (candidate == "" || candidate ~ /^#/ || candidate ~ /^!/) continue
+    if (skip_exceptions && candidate ~ /^@@/) continue
     sub(/^@@/, "", candidate)
     sub(/^\|\|/, "", candidate)
     sub(/^\|/, "", candidate)

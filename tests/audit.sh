@@ -26,9 +26,10 @@ printf '%s\n' "-----------------------------------------------------------------
 audit_source() { # url mode
   local url="$1" mode="$2"
   local page="$WORK_DIR/audit.page" cands="$WORK_DIR/audit.cands" ok="$WORK_DIR/audit.ok" rej="$WORK_DIR/audit.rej"
-  local reject_suffix=0 raw cand valid reasons
+  local reject_suffix=0 skip_exceptions=0 raw cand valid reasons
 
   [[ "$mode" == "allow" ]] && reject_suffix=1
+  [[ "$mode" == "block" ]] && skip_exceptions=1
   rm -f "$page" "$cands" "$ok" "$rej"
 
   if ! download "$url" "$page" || [[ ! -s "$page" ]]; then
@@ -37,10 +38,10 @@ audit_source() { # url mode
   fi
 
   raw=$(count_lines "$page")
-  awk -f "$LIB_DIR/extract.awk" "$page" | sort -u > "$cands"
+  awk -v skip_exceptions="$skip_exceptions" -f "$LIB_DIR/extract.awk" "$page" | sort -u > "$cands"
   cand=$(count_lines "$cands")
   awk -v tlds="$TLD_LIST" -v psl_rules="$WORK_DIR/psl.rules" -v reject_suffix="$reject_suffix" \
-      -v reason_file="$rej" -f "$LIB_DIR/psl.awk" -f "$LIB_DIR/validate.awk" "$cands" > "$ok"
+      -v reason_file="$rej" -f "$LIB_DIR/punycode.awk" -f "$LIB_DIR/psl.awk" -f "$LIB_DIR/validate.awk" "$cands" > "$ok"
   valid=$(count_lines "$ok")
 
   reasons=""
@@ -85,7 +86,7 @@ dups=$(sort "$BLOCK" | uniq -d | count_lines)
 check "no duplicates" 0 "$dups"
 
 invalid=$(awk -v tlds="$TLD_LIST" -v psl_rules="$WORK_DIR/psl.rules" -v reject_suffix=0 \
-  -f "$LIB_DIR/psl.awk" -f "$LIB_DIR/validate.awk" "$BLOCK" | count_lines)
+  -f "$LIB_DIR/punycode.awk" -f "$LIB_DIR/psl.awk" -f "$LIB_DIR/validate.awk" "$BLOCK" | count_lines)
 check "every entry passes validation" "$total" "$invalid"
 
 redundant=$(awk -f "$LIB_DIR/psl.awk" -f "$LIB_DIR/reduce.awk" "$BLOCK" | sort -u | count_lines)
