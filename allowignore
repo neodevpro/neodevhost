@@ -50,6 +50,47 @@ sovrn
 adform
 smartadserver
 
+# --- 已启用：行为分析 / 归因 / 联盟营销（2026-12 起通用广告拦不住的主因）---
+# 上游白名单把这些"数据分析平台"整站放行，导致 hotjar / mixpanel / segment /
+# amplitude 之类的采集子域永远进不了屏蔽列表；联盟营销（skimlinks、viglink、
+# shareasale、awin1、prf.hn …）同理会把跳转域放行，广告返利链接得以解封。
+hotjar
+mouseflow
+bugsnag
+mixpanel
+amplitude
+segment
+heapanalytics
+fullstory
+siftscience
+kochava
+quantcast
+bluekai
+crwdcntrl
+everesttech
+omtrdc
+fwmrm
+connatix
+contextweb
+liftoff
+optimizely
+# 联盟营销（affiliate）跳转 / 结算域
+skimresources
+viglink
+linksynergy
+shareasale
+awin1
+refersion
+pepperjamnetwork
+redirectingat
+anrdoezrs
+dpbolvw
+tkqlhce
+# 域名型条目：只放行过 prf.hn（Partnerize 推广跳转）
+# 注：customer.io 故意不放行——它是营销邮件的点击统计域（track.customer.io），
+#     在 DNS 层屏蔽会让邮件里的链接点不开，收益为零（根域本来就在屏蔽源里）。
+prf.hn
+
 # --- 已启用：大厂的广告/分析入口（恢复到 2026-11 之前的行为）---
 # yahoo → ads.yahoo.com，bing → bat.bing.com，facebook → pixel.facebook.com
 # tiktok → analytics.tiktok.com，linkedin → px.ads.linkedin.com
