@@ -38,6 +38,18 @@ yandex
 twitter
 pinterest
 
+# --- 已启用：上游白名单仍在放行的广告 SSP / 素材域 ---
+# 2mdn.net → Google Display 素材，sascdn.com → Smart AdServer，
+# indexww → Index Exchange 预竞价，quantserve → Quantcast，
+# sovrn / adform / smartadserver → 各自 RTB 域。
+2mdn
+sascdn
+indexww
+quantserve
+sovrn
+adform
+smartadserver
+
 # --- 已启用：大厂的广告/分析入口（恢复到 2026-11 之前的行为）---
 # yahoo → ads.yahoo.com，bing → bat.bing.com，facebook → pixel.facebook.com
 # tiktok → analytics.tiktok.com，linkedin → px.ads.linkedin.com
