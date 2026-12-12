@@ -10,11 +10,11 @@
 [![License](https://img.shields.io/github/license/neodevpro/neodevhost.svg)](https://github.com/neodevpro/neodevhost/blob/master/LICENSE)
 
 ```
-Total ad / tracking block list 屏蔽追踪广告总数: 248688
+Total ad / tracking block list 屏蔽追踪广告总数: 248565
 
-Total allowlist list 允许名单总数: 14986
+Total allowlist list 允许名单总数: 15054
 
-Total upstream-non-accessable list 上游无法访问域名总数: 29787
+Total upstream-non-accessable list 上游无法访问域名总数: 29901
 
 Update 更新时间: 2026-12-12
 ```
@@ -43,7 +43,7 @@ Rebuilt and validated every day at 08:00 UTC by GitHub Actions.
 
 ## 下载 Download
 
-Number of Domain 域名数目： 248688
+Number of Domain 域名数目： 248565
 
 | Format 格式 | 适用于 Works with | 下载 Raw | 国内加速 China mirror |
 |---|---|:---:|:---:|
